@@ -18,6 +18,8 @@ logging.basicConfig(
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+logging.getLogger('httpx').setLevel(logging.WARNING)
+logging.getLogger('telegram').setLevel(logging.WARNING)
 
 # Get environment variables
 TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')
@@ -26,7 +28,14 @@ CHECK_INTERVAL = int(os.environ.get('CHECK_INTERVAL', 3600))  # Default: 1 hour
 FEEDS_FILE = os.environ.get('FEEDS_FILE', '/app/data/feeds.txt')
 INCLUDE_DESCRIPTION = os.environ.get('INCLUDE_DESCRIPTION', 'false').lower() == 'true'  # Default: false
 DISABLE_NOTIFICATION = os.environ.get('DISABLE_NOTIFICATION', 'false').lower() == 'true'  # Default: false
+SEND_STARTUP_MESSAGE = os.environ.get('SEND_STARTUP_MESSAGE', 'false').lower() == 'true'  # Default: false
+ALLOWED_LINK_PREFIXES = tuple(
+    value.strip()
+    for value in os.environ.get('ALLOWED_LINK_PREFIXES', '').split(',')
+    if value.strip()
+)
 MAX_MESSAGE_LENGTH = 4096  # Maximum character limit for Telegram messages
+READ_MORE_LABEL = "Read on Arbitral Digest"
 
 # File to store already sent articles
 HISTORY_FILE = "/app/data/sent_items.json"
@@ -39,6 +48,43 @@ def strip_html(html_content: str) -> str:
     # Unescape HTML entities and normalize whitespace
     text = html.unescape(text)
     return ' '.join(text.split())
+
+
+def escape_markdown_text(text: str) -> str:
+    """Escape text inserted into Telegram legacy Markdown."""
+    return (
+        text.replace('\\', '\\\\')
+        .replace('_', '\\_')
+        .replace('*', '\\*')
+        .replace('`', '\\`')
+        .replace('[', '\\[')
+    )
+
+
+def truncate_description(description: str, limit: int = 150) -> str:
+    """Return a compact plain-text description for a Telegram preview."""
+    text = strip_html(description)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3].rstrip() + '...'
+
+
+def build_entry_message(entry):
+    """Build a single Arbitral Digest entry notification."""
+    title = escape_markdown_text(entry['title'])
+    link = entry['link']
+    parts = [title]
+
+    if INCLUDE_DESCRIPTION and entry.get('description'):
+        description = truncate_description(entry['description'])
+        if description:
+            parts.extend(['', escape_markdown_text(description)])
+
+    if link:
+        safe_link = link.replace(')', '%29')
+        parts.extend(['', f'[{READ_MORE_LABEL}]({safe_link})'])
+
+    return '\n'.join(parts)
 
 
 def load_feeds():
@@ -87,39 +133,20 @@ async def send_telegram_message(bot, chat_id, message):
         return False
 
 async def send_grouped_messages(bot, messages_by_feed):
-    """Send messages grouped by feed."""
+    """Send new entries as individual Arbitral Digest notifications."""
     if not messages_by_feed:
         logger.info("No new content to notify")
         return True
 
-    for feed_title, entries in messages_by_feed.items():
+    for _feed_title, entries in messages_by_feed.items():
         if not entries:
             continue
 
-        header = f"📢 *New content from {feed_title}*\n\n"
-        entries_text = ""
-
         for entry in entries:
-            entry_text = f"• *{entry['title']}*\n"
+            message = build_entry_message(entry)
+            await send_telegram_message(bot, TELEGRAM_CHAT_ID, message[:MAX_MESSAGE_LENGTH])
+            await asyncio.sleep(1)
 
-            if INCLUDE_DESCRIPTION and entry.get('description'):
-                desc = strip_html(entry['description'])
-                if len(desc) > 150:
-                    desc = desc[:147] + '...'
-                entry_text += f"  _{desc}_\n"
-
-            entry_text += f"\n  {entry['link']}\n\n"
-
-            if len(header) + len(entries_text) + len(entry_text) > MAX_MESSAGE_LENGTH:
-                await send_telegram_message(bot, TELEGRAM_CHAT_ID, header + entries_text)
-                entries_text = entry_text
-            else:
-                entries_text += entry_text
-
-        if entries_text:
-            await send_telegram_message(bot, TELEGRAM_CHAT_ID, header + entries_text)
-
-        await asyncio.sleep(1)
 
     return True
 
@@ -158,6 +185,9 @@ async def check_feeds(bot):
 
                 title = entry.title if hasattr(entry, 'title') else "No title"
                 link = entry.link if hasattr(entry, 'link') else ""
+                if ALLOWED_LINK_PREFIXES and not link.startswith(ALLOWED_LINK_PREFIXES):
+                    logger.info(f"Skipping feed entry outside allowed link prefixes: {link}")
+                    continue
                 description = ""
                 if INCLUDE_DESCRIPTION:
                     description = getattr(entry, 'description', '') or getattr(entry, 'summary', '')
@@ -179,10 +209,11 @@ async def main_async():
         return
 
     bot = Bot(token=TELEGRAM_BOT_TOKEN)
-    await send_telegram_message(
-        bot, TELEGRAM_CHAT_ID,
-        "🤖 *RSS Monitoring Bot started!*\nActive feed monitoring. Configuration loaded from file."
-    )
+    if SEND_STARTUP_MESSAGE:
+        await send_telegram_message(
+            bot, TELEGRAM_CHAT_ID,
+            "RSS Monitoring Bot started. Active feed monitoring."
+        )
 
     while True:
         sent_items = await check_feeds(bot)
